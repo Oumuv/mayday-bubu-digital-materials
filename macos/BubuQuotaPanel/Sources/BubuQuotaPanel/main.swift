@@ -67,6 +67,24 @@ private func panelPlacement(
     )
 }
 
+private func geometricFallbackVisibleRect(in overlayRect: NSRect) -> NSRect? {
+    let aspectRatio = overlayRect.width / max(1, overlayRect.height)
+    guard overlayRect.width >= 360,
+          overlayRect.height >= 360,
+          abs(aspectRatio - (408.0 / 400.0)) <= 0.12
+    else { return nil }
+
+    let estimatedWidth = overlayRect.width * (107.0 / 408.0)
+    let estimatedHeight = max(1, estimatedWidth * (177.0 / 163.0) - petSpriteTopPaddingInsideAnchor)
+    let visibleTop = overlayRect.maxY - overlayRect.height * (274.0 / 400.0)
+    return NSRect(
+        x: overlayRect.midX - estimatedWidth / 2,
+        y: visibleTop - estimatedHeight,
+        width: estimatedWidth,
+        height: estimatedHeight
+    )
+}
+
 private final class RuntimeHealthWriter {
     private let fileURL: URL = {
         if let override = ProcessInfo.processInfo.environment["BUBU_PANEL_HEALTH_FILE"],
@@ -884,6 +902,7 @@ private final class PetWindowLocator {
     private var lastVisualProbeAt: CFAbsoluteTime = 0
     private var lastOverlayStateReadAt: CFAbsoluteTime = 0
     private var storedOverlayLocations: [StoredOverlayLocation] = []
+    private var storedDisplayID: String?
     private(set) var overlayOpen: Bool?
 
     func locate() -> LocatedPet? {
@@ -979,6 +998,15 @@ private final class PetWindowLocator {
             }
         }
 
+        if let visibleRect = geometricFallbackVisibleRect(in: converted.0) {
+            return LocatedPet(
+                overlayRect: converted.0,
+                visibleRect: visibleRect,
+                screen: converted.1,
+                source: "window-geometry-fallback"
+            )
+        }
+
         return nil
     }
 
@@ -1002,9 +1030,28 @@ private final class PetWindowLocator {
             return
         }
 
+        let activeDisplayID: String?
+        if let number = overlay["displayId"] as? NSNumber {
+            activeDisplayID = number.stringValue
+        } else {
+            activeDisplayID = overlay["displayId"] as? String
+        }
+        if activeDisplayID != storedDisplayID {
+            storedDisplayID = activeDisplayID
+            cachedWindowID = nil
+            cachedMascotMetrics = nil
+        }
+
         var locations: [StoredOverlayLocation] = []
 
-        func addEntry(_ entry: [String: Any], isPrimary: Bool = false) {
+        func addEntry(
+            _ entry: [String: Any],
+            displayID: String? = nil,
+            isPrimary: Bool = false
+        ) {
+            if !isPrimary, let activeDisplayID, displayID != activeDisplayID {
+                return
+            }
             guard let x = entry["x"] as? NSNumber,
                   let y = entry["y"] as? NSNumber,
                   let width = entry["width"] as? NSNumber,
@@ -1026,9 +1073,15 @@ private final class PetWindowLocator {
         // The root entry is the most recently active display and is the best fallback.
         addEntry(overlay, isPrimary: true)
         if let byDisplayID = overlay["byDisplayId"] as? [String: Any] {
-            for value in byDisplayID.values {
+            for (key, value) in byDisplayID {
                 if let entry = value as? [String: Any] {
-                    addEntry(entry)
+                    let entryDisplayID: String
+                    if let number = entry["displayId"] as? NSNumber {
+                        entryDisplayID = number.stringValue
+                    } else {
+                        entryDisplayID = entry["displayId"] as? String ?? key
+                    }
+                    addEntry(entry, displayID: entryDisplayID)
                 }
             }
         }
@@ -1036,7 +1089,13 @@ private final class PetWindowLocator {
         if let byResolution = overlay["byResolution"] as? [String: Any] {
             for value in byResolution.values {
                 if let entry = value as? [String: Any] {
-                    addEntry(entry)
+                    let entryDisplayID: String?
+                    if let number = entry["displayId"] as? NSNumber {
+                        entryDisplayID = number.stringValue
+                    } else {
+                        entryDisplayID = entry["displayId"] as? String
+                    }
+                    addEntry(entry, displayID: entryDisplayID)
                 }
             }
         }
@@ -1156,7 +1215,7 @@ private final class PetWindowLocator {
         let bytesPerRow = image.bytesPerRow
         let minX = max(0, Int(Double(image.width) * 0.50))
         let maxX = min(image.width, Int(Double(image.width) * 0.85))
-        let maxY = min(image.height, 190)
+        let maxY = image.height
         let roiWidth = maxX - minX
         guard bytesPerPixel >= 4, roiWidth > 0 else { return nil }
 
@@ -1640,7 +1699,42 @@ private func runPlacementSelfTest() -> Never {
         }
     }
 
-    print("placement-self-test: 6/6 passed; gap=14.0; centerError=0.0")
+    let staleStateURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("bubu-stale-display-state-\(UUID().uuidString).json")
+    let staleState = #"{"electron-avatar-overlay-open":true,"electron-avatar-overlay-bounds":{"x":500,"y":300,"displayId":2,"placement":"top-end","byDisplayId":{"3":{"x":100,"y":300,"width":356,"height":320,"displayId":3,"placement":"top-end","mascot":{"left":221,"top":196,"width":107,"height":116}}}}}"#
+    do {
+        try Data(staleState.utf8).write(to: staleStateURL)
+    } catch {
+        fputs("cross-display-stale-anchor: cannot create state fixture: \(error)\n", stderr)
+        exit(1)
+    }
+    defer { try? FileManager.default.removeItem(at: staleStateURL) }
+    setenv("BUBU_CODEX_STATE_FILE", staleStateURL.path, 1)
+
+    if let staleLocation = PetWindowLocator().locateSavedState() {
+        fputs(
+            "cross-display-stale-anchor: expected no saved location, got \(staleLocation.source)\n",
+            stderr
+        )
+        exit(1)
+    }
+
+    let currentOverlay = NSRect(x: 1_477, y: 50, width: 408, height: 400)
+    guard let fallbackRect = geometricFallbackVisibleRect(in: currentOverlay) else {
+        fputs("current-window-geometry: expected a fallback rectangle\n", stderr)
+        exit(1)
+    }
+    guard abs(fallbackRect.midX - currentOverlay.midX) <= 0.01 else {
+        fputs("current-window-geometry: center mismatch\n", stderr)
+        exit(1)
+    }
+    let expectedTop = currentOverlay.maxY - 274
+    guard abs(fallbackRect.maxY - expectedTop) <= 0.01 else {
+        fputs("current-window-geometry: top mismatch\n", stderr)
+        exit(1)
+    }
+
+    print("placement-self-test: 8/8 passed; gap=14.0; centerError=0.0")
     exit(0)
 }
 
